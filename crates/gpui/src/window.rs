@@ -1305,6 +1305,9 @@ pub struct Window {
     rendered_entity_stack: Vec<EntityId>,
     element_offset_stack: Vec<Point<Pixels>>,
     element_opacity: f32,
+    /// The area inside the border and padding of the nearest scroll container being
+    /// prepainted, which sticky elements stick to the top of.
+    scrollport: Option<Bounds<Pixels>>,
     pub(crate) prepaint_group_hover: SmallVec<[(SharedString, u32, bool); 2]>,
     content_mask_stack: Vec<ContentMask<Pixels>>,
     requested_autoscroll: Option<Bounds<Pixels>>,
@@ -2481,6 +2484,7 @@ impl Window {
             element_offset_stack: Vec::new(),
             content_mask_stack: Vec::new(),
             element_opacity: 1.0,
+            scrollport: None,
             prepaint_group_hover: SmallVec::new(),
             requested_autoscroll: None,
             last_text_input_configuration: None,
@@ -4837,6 +4841,54 @@ impl Window {
         result
     }
 
+    /// Prepaints the contents of a scroll container. `None` keeps the scrollport of the ancestors.
+    pub(crate) fn with_scrollport<R>(
+        &mut self,
+        scrollport: Option<Bounds<Pixels>>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.invalidator.debug_assert_prepaint();
+        let previous_scrollport = self.scrollport;
+        if let Some(mut scrollport) = scrollport {
+            scrollport.size.height = scrollport.size.height.max(Pixels::ZERO);
+            self.scrollport = Some(scrollport);
+        }
+        let result = f(self);
+        self.scrollport = previous_scrollport;
+        result
+    }
+
+    /// The indices of the children that must be drawn last because of sticky ones among them.
+    pub(crate) fn raised_children(&self, children: &[LayoutId]) -> Vec<usize> {
+        let layout_engine = self.layout_engine.as_ref();
+        layout_engine
+            .filter(|_| self.scrollport.is_some())
+            .map_or(Vec::new(), |engine| engine.raised_children(children))
+    }
+
+    /// The element offset that keeps a sticky element in the scrollport, as far as
+    /// `containing_bottom`, the bottom of the area its parent gives it. `None` if it isn't stuck.
+    pub(crate) fn sticky_offset(
+        &mut self,
+        layout_id: LayoutId,
+        containing_bottom: Pixels,
+    ) -> Option<Point<Pixels>> {
+        let scrollport = self.scrollport?;
+        let (top, margin_bottom) = self.layout_engine.as_ref()?.sticky_top_and_bottom_margin(
+            layout_id,
+            scrollport.size.height,
+            self.scale_factor(),
+        )?;
+        let bounds = self.layout_bounds(layout_id);
+        let room = containing_bottom - bounds.bottom() - margin_bottom;
+        let shift = self.pixel_snap((scrollport.top() + top - bounds.top()).min(room));
+        // The shift is between snapped edges, so add it to the snapped offset. Added to a
+        // fractional one it could round differently and jitter while scrolling.
+        let mut offset = self.element_offset();
+        offset.y = self.pixel_snap(offset.y) + shift;
+        (shift > Pixels::ZERO).then_some(offset)
+    }
+
     /// Perform prepaint on child elements in a "retryable" manner, so that any side effects
     /// of prepaints can be discarded before prepainting again. This is used to support autoscroll
     /// where we need to prepaint children to detect the autoscroll bounds, then adjust the
@@ -5114,6 +5166,25 @@ impl Window {
         } else {
             f(self)
         }
+    }
+
+    /// Paints `raised` children over their siblings. Tab stops keep the written order.
+    #[inline(never)]
+    pub(crate) fn paint_raised_children_last(
+        &mut self,
+        count: usize,
+        raised: &[usize],
+        mut paint_child: impl FnMut(usize, &mut Self),
+    ) {
+        for last in [false, true] {
+            for ix in (0..count).filter(|ix| raised.binary_search(ix).is_ok() == last) {
+                let records = &mut self.rendered_frame.records;
+                records.push_tab_stop(tab_stop::TabStopOperation::Sibling(ix));
+                paint_child(ix, self);
+            }
+        }
+        let records = &mut self.rendered_frame.records;
+        records.push_tab_stop(tab_stop::TabStopOperation::SiblingsEnd(count));
     }
 
     /// Defers the drawing of the given element, scheduling it to be painted on top of the currently-drawn tree

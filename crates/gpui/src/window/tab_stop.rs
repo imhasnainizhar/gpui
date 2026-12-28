@@ -12,6 +12,9 @@ use crate::{FocusHandle, FocusId};
 #[derive(Debug, Default)]
 pub(super) struct TabStopMap {
     current_path: TabStopPath,
+    /// The operations of each open [`TabStopOperation::Sibling`] and the index it is written
+    /// at. They are applied in written order once all of the siblings are known.
+    siblings: Vec<(usize, Vec<TabStopOperation>)>,
     insertion_history: Vec<TabStopOperation>,
     /// Index into `nodes` of each focus handle's most recent insertion.
     by_id: FxHashMap<FocusId, usize>,
@@ -24,13 +27,21 @@ pub(super) enum TabStopOperation {
     Insert(FocusHandle),
     Group(TabIndex),
     GroupEnd,
+    /// Starts the operations of the sibling written at this index, for siblings painted in
+    /// another order than the one they are written in.
+    Sibling(usize),
+    /// Ends this many siblings.
+    SiblingsEnd(usize),
 }
 
 impl TabStopOperation {
     fn focus_handle(&self) -> Option<&FocusHandle> {
         match self {
             TabStopOperation::Insert(focus_handle) => Some(focus_handle),
-            TabStopOperation::Group(_) | TabStopOperation::GroupEnd => None,
+            TabStopOperation::Group(_)
+            | TabStopOperation::GroupEnd
+            | TabStopOperation::Sibling(_)
+            | TabStopOperation::SiblingsEnd(_) => None,
         }
     }
 }
@@ -107,6 +118,7 @@ impl TabStopMap {
 
     pub(super) fn clear(&mut self) {
         self.current_path.0.clear();
+        self.siblings.clear();
         self.insertion_history.clear();
         self.by_id.clear();
         self.nodes.clear();
@@ -164,6 +176,17 @@ impl TabStopMap {
 
     pub(super) fn apply(&mut self, op: &TabStopOperation) {
         match op {
+            TabStopOperation::Sibling(index) => self.siblings.push((*index, Vec::new())),
+            TabStopOperation::SiblingsEnd(count) => {
+                let mut siblings = self.siblings.split_off(self.siblings.len() - count);
+                siblings.sort_unstable_by_key(|(index, _)| *index);
+                for op in siblings.iter().flat_map(|(_, operations)| operations) {
+                    self.apply(op);
+                }
+            }
+            op if let Some((_, operations)) = self.siblings.last_mut() => {
+                operations.push(op.clone());
+            }
             TabStopOperation::Insert(focus_handle) => self.insert(focus_handle.clone()),
             TabStopOperation::Group(tab_index) => self.begin_group(*tab_index),
             TabStopOperation::GroupEnd => self.end_group(),
@@ -201,6 +224,9 @@ impl TabStopMap {
                 ),
                 TabStopOperation::Group(index) => TabStopSnapshot::Group(*index),
                 TabStopOperation::GroupEnd => TabStopSnapshot::End,
+                TabStopOperation::Sibling(_) | TabStopOperation::SiblingsEnd(_) => {
+                    unreachable!("sibling operations are not kept in the history")
+                }
             })
             .collect()
     }

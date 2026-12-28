@@ -1356,11 +1356,14 @@ impl StateInner {
 
             // Only paint the visible items, if there is actually any space for them (taking padding into account)
             if bounds.size.height > padding.top + padding.bottom {
+                let scrollport = Some(bounds.extend(padding.map(|inset| -*inset)));
                 let mut item_origin = bounds.origin + Point::new(padding.left, padding.top);
                 item_origin.y -= layout.scroll_top.offset_in_item;
                 for item in &mut layout.item_layouts {
                     window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                        item.element.prepaint_at(item_origin, window, cx);
+                        window.with_scrollport(scrollport, |window| {
+                            item.element.prepaint_at(item_origin, window, cx);
+                        });
                     });
 
                     if let Some(autoscroll_bounds) = window.take_autoscroll()
@@ -4365,6 +4368,31 @@ mod test {
         assert!(!state.is_following_tail());
         draw(cx);
         assert_eq!(state.logical_scroll_top(), list_offset(20, 0.));
+    }
+
+    #[gpui::test]
+    fn test_sticky_header_inside_an_item_sticks_to_the_list(cx: &mut TestAppContext) {
+        let cx = &mut cx.add_empty_window();
+        let state = ListState::new(2, crate::ListAlignment::Top, px(0.));
+        state.scroll_to(list_offset(0, 50.));
+        TestView {
+            state,
+            padding: [10., 0.],
+            render_item: Rc::new(|_| {
+                div()
+                    .child(
+                        div()
+                            .sticky()
+                            .top_0()
+                            .h(px(20.))
+                            .debug_selector(|| "header".into()),
+                    )
+                    .child(div().h(px(200.)))
+                    .into_any()
+            }),
+        }
+        .draw(100., cx);
+        assert_eq!(cx.debug_bounds("header").unwrap().top(), px(10.));
     }
 
     fn draw_painted_list(

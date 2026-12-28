@@ -20,6 +20,8 @@ struct ViewRecording {
 struct ViewCacheKey {
     bounds: Bounds<Pixels>,
     content_mask: ContentMask<Pixels>,
+    /// Sticky elements in the view depend on it. The mask doesn't follow it past the window's edge.
+    scrollport: Option<Bounds<Pixels>>,
     text_style: TextStyle,
     rem_size: Pixels,
     /// Stored as bits so that a NaN opacity still matches itself.
@@ -48,6 +50,7 @@ impl Window {
                 let cache_key = ViewCacheKey {
                     bounds,
                     content_mask: window.content_mask(),
+                    scrollport: window.scrollport,
                     text_style: window.text_style(),
                     rem_size: window.rem_size(),
                     opacity_bits: window.element_opacity().to_bits(),

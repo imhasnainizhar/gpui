@@ -597,6 +597,27 @@ impl A11yNodeBuilder {
         self.nodes_stack.last_mut()
     }
 
+    pub(crate) fn current_child_count(&self) -> usize {
+        self.nodes_stack
+            .last()
+            .map_or(0, |node| node.children().len())
+    }
+
+    /// Moves the children that the current node gained since it had `count` of them to `index`,
+    /// and returns how many there are. Used for elements prepainted out of order.
+    pub(crate) fn move_children_since(&mut self, count: usize, index: usize) -> usize {
+        let Some(node) = self.nodes_stack.last_mut() else {
+            return 0;
+        };
+        let added = node.children().len() - count;
+        if added > 0 {
+            let mut children = node.children().to_vec();
+            children[index..].rotate_right(added);
+            node.set_children(children);
+        }
+        added
+    }
+
     /// Pop the current node off the stack and finalize it into the all_nodes
     /// list.
     pub(crate) fn pop(&mut self) {

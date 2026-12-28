@@ -17,7 +17,7 @@
 
 use crate::{
     AnyElement, App, Bounds, Display, Element, ElementId, GlobalElementId, Hitbox,
-    ImageCacheProvider, InspectorElementId, InteractiveElement, Interactivity, LayoutId,
+    ImageCacheProvider, InspectorElementId, InteractiveElement, Interactivity, LayoutId, Overflow,
     ParentElement, Pixels, Point, StyleRefinement, Styled, Window,
     element::{ElementBox, element_box},
     point,
@@ -89,6 +89,43 @@ impl Div {
     }
 }
 
+/// Prepaints `raised` children after their siblings, so that their hitboxes are above the
+/// ones they cover. The accessibility tree keeps the written order.
+#[inline(never)]
+fn prepaint_raised_children_last(
+    children: &mut [StackSafe<AnyElement>],
+    frame_state: &DivFrameState,
+    order_fn: Option<&ElementBox<PrepaintOrder>>,
+    containing_bottom: Pixels,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let order = match order_fn {
+        Some(order_fn) => order_fn(window, cx),
+        None => (0..children.len()).collect(),
+    };
+    let mut skipped = Vec::new();
+    for ix in order {
+        if frame_state.raised.binary_search(&ix).is_ok() {
+            skipped.push((ix, window.a11y.nodes.current_child_count()));
+        } else if let Some(child) = children.get_mut(ix) {
+            child.prepaint(window, cx);
+        }
+    }
+
+    let mut inserted_nodes = 0;
+    for (ix, node_index) in skipped {
+        let node_count = window.a11y.nodes.current_child_count();
+        let offset = window.sticky_offset(frame_state.child_layout_ids[ix], containing_bottom);
+        let offset = offset.unwrap_or_else(|| window.element_offset());
+        children[ix].prepaint_at(offset, window, cx);
+        inserted_nodes += window
+            .a11y
+            .nodes
+            .move_children_since(node_count, node_index + inserted_nodes);
+    }
+}
+
 /// A frame state for a `Div` element, which contains layout IDs for its children.
 ///
 /// This struct is used internally by the `Div` element to manage the layout state of its children
@@ -97,6 +134,8 @@ impl Div {
 /// bounds of the children after the layout phase is complete.
 pub struct DivFrameState {
     child_layout_ids: SmallVec<[LayoutId; 2]>,
+    /// The children that are drawn above their siblings, by index.
+    raised: Vec<usize>,
 }
 
 impl Styled for Div {
@@ -188,7 +227,13 @@ impl Element for Div {
             )
         });
 
-        (layout_id, DivFrameState { child_layout_ids })
+        (
+            layout_id,
+            DivFrameState {
+                child_layout_ids,
+                raised: Vec::new(),
+            },
+        )
     }
 
     #[cfg_attr(feature = "stacker", stacksafe::stacksafe)]
@@ -259,9 +304,35 @@ impl Element for Div {
                     return hitbox;
                 }
 
+                let content_bounds = |window: &mut Window| {
+                    let border = style.border_widths.to_pixels(window.rem_size());
+                    bounds.extend((window.element_padding() + border).map(|inset| -*inset))
+                };
+                let scrollport = match style.overflow.y {
+                    Overflow::Visible | Overflow::Clip => None,
+                    Overflow::Hidden | Overflow::Scroll => Some(content_bounds(window)),
+                };
+
                 window.with_image_cache(image_cache, |window| {
-                    window.with_element_offset(scroll_offset, |window| {
-                        if let Some(order_fn) = &self.prepaint_order_fn {
+                    let prepaint_children = |window: &mut Window| {
+                        request_layout.raised =
+                            window.raised_children(&request_layout.child_layout_ids);
+                        if !request_layout.raised.is_empty() {
+                            let mut containing_bottom = content_bounds(window).bottom();
+                            if scrollport.is_some() {
+                                // The children of a scroll container can use everything that scrolls.
+                                containing_bottom =
+                                    containing_bottom.max(child_max.y) + scroll_offset.y;
+                            }
+                            prepaint_raised_children_last(
+                                &mut self.children,
+                                request_layout,
+                                self.prepaint_order_fn.as_ref(),
+                                containing_bottom,
+                                window,
+                                cx,
+                            );
+                        } else if let Some(order_fn) = &self.prepaint_order_fn {
                             let order = order_fn(window, cx);
                             for idx in order {
                                 if let Some(child) = self.children.get_mut(idx) {
@@ -273,6 +344,9 @@ impl Element for Div {
                                 child.prepaint(window, cx);
                             }
                         }
+                    };
+                    window.with_scrollport(scrollport, |window| {
+                        window.with_element_offset(scroll_offset, prepaint_children)
                     });
 
                     if let Some(listener) = self.prepaint_listener.as_ref() {
@@ -291,7 +365,7 @@ impl Element for Div {
         global_id: Option<&GlobalElementId>,
         inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
+        request_layout: &mut Self::RequestLayoutState,
         hitbox: &mut Option<Hitbox>,
         window: &mut Window,
         cx: &mut App,
@@ -315,11 +389,378 @@ impl Element for Div {
                         return;
                     }
 
+                    if !request_layout.raised.is_empty() {
+                        window.paint_raised_children_last(
+                            self.children.len(),
+                            &request_layout.raised,
+                            |ix, window| self.children[ix].paint(window, cx),
+                        );
+                        return;
+                    }
+
                     for child in &mut self.children {
                         child.paint(window, cx);
                     }
                 },
             )
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        AnyElement, Background, Context, FocusHandle, IntoElement, Modifiers, Render, ScrollHandle,
+        StyleRefinement, TestAppContext, VisualTestContext, Window, accesskit::Role, div, point,
+        prelude::*, px, relative,
+    };
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
+
+    struct TestView(Box<dyn Fn() -> AnyElement>);
+
+    impl Render for TestView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            (self.0)()
+        }
+    }
+
+    fn open(
+        cx: &mut TestAppContext,
+        render: impl Fn() -> AnyElement + 'static,
+    ) -> VisualTestContext {
+        cx.add_window_view(|_, _| TestView(Box::new(render))).1
+    }
+
+    /// Scrolls down to `y` and returns the distance of each element from the top of the window.
+    fn tops_at<const N: usize>(
+        cx: &mut VisualTestContext,
+        handle: &ScrollHandle,
+        y: f32,
+        selectors: [&'static str; N],
+    ) -> [f32; N] {
+        handle.set_offset(point(px(0.), px(-y)));
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        selectors.map(|selector| cx.debug_bounds(selector).unwrap().top().into())
+    }
+
+    fn top_quad(cx: &mut VisualTestContext) -> Background {
+        cx.update(|window, _| {
+            let quads = window.rendered_frame.scene.quads.iter();
+            quads.max_by_key(|quad| quad.order).unwrap().background
+        })
+    }
+
+    #[gpui::test]
+    fn sticky_header_is_pushed_out_by_the_end_of_its_section(cx: &mut TestAppContext) {
+        let handle = ScrollHandle::new();
+        let cx = &mut open(cx, {
+            let handle = handle.clone();
+            move || {
+                let section = |header: &'static str, label: &'static str| {
+                    div()
+                        .pb(px(10.))
+                        .child(
+                            div()
+                                .sticky()
+                                .top_0()
+                                .h(px(20.))
+                                .mb(px(5.))
+                                .debug_selector(move || header.into())
+                                .child(div().size_2().debug_selector(move || label.into())),
+                        )
+                        .child(div().h(px(95.)))
+                };
+                div()
+                    .id("scroller")
+                    .h(px(100.))
+                    .overflow_y_scroll()
+                    .track_scroll(&handle)
+                    .child(section("a", "a-label"))
+                    .child(section("b", "b-label"))
+                    .into_any_element()
+            }
+        });
+
+        // Each section is 130 px tall. Its header can go down to 25 px above its padding.
+        let selectors = ["a", "a-label", "b"];
+        assert_eq!(tops_at(cx, &handle, 0., selectors), [0., 0., 130.]);
+        let item_bounds = handle.bounds_for_item(1);
+        assert_eq!(tops_at(cx, &handle, 50., selectors), [0., 0., 80.]);
+        assert_eq!(tops_at(cx, &handle, 105., selectors), [-10., -10., 25.]);
+        assert_eq!(tops_at(cx, &handle, 140., selectors), [-45., -45., 0.]);
+        assert_eq!(handle.bounds_for_item(1), item_bounds);
+        assert_eq!(tops_at(cx, &handle, 0., selectors), [0., 0., 130.]);
+    }
+
+    #[gpui::test]
+    fn sticky_child_of_the_scroller_sticks_until_the_content_ends(cx: &mut TestAppContext) {
+        let handle = ScrollHandle::new();
+        let cx = &mut open(cx, {
+            let handle = handle.clone();
+            move || {
+                let header = |name: &'static str| {
+                    div()
+                        .sticky()
+                        .flex_none()
+                        .h(px(20.))
+                        .debug_selector(move || name.into())
+                };
+                div()
+                    .id("scroller")
+                    .flex()
+                    .flex_col()
+                    .h(px(100.))
+                    .border_2()
+                    .pt(px(10.))
+                    .overflow_y_scroll()
+                    .track_scroll(&handle)
+                    .child(header("offset").top(px(8.)))
+                    .child(header("without-top").left(px(8.)).bottom(px(8.)))
+                    .child(div().flex_none().h(px(500.)))
+                    .into_any_element()
+            }
+        });
+
+        let selectors = ["offset", "without-top"];
+        assert_eq!(tops_at(cx, &handle, 0., selectors), [20., 32.]);
+        assert_eq!(tops_at(cx, &handle, 1., selectors), [20., 31.]);
+        assert_eq!(tops_at(cx, &handle, 200., selectors), [20., -168.]);
+        assert_eq!(tops_at(cx, &handle, 450., selectors), [20., -418.]);
+    }
+
+    #[gpui::test]
+    fn sticky_uses_the_nearest_scroller(cx: &mut TestAppContext) {
+        let (outer, inner) = (ScrollHandle::new(), ScrollHandle::new());
+        let cx = &mut open(cx, {
+            let (outer, inner) = (outer.clone(), inner.clone());
+            move || {
+                div()
+                    .id("outer")
+                    .h(px(200.))
+                    .overflow_y_scroll()
+                    .track_scroll(&outer)
+                    .child(
+                        div()
+                            .id("inner")
+                            .h(px(100.))
+                            .overflow_y_scroll()
+                            .track_scroll(&inner)
+                            .child(
+                                div()
+                                    .sticky()
+                                    .top_0()
+                                    .h(px(20.))
+                                    .debug_selector(|| "inner-header".into()),
+                            )
+                            .child(div().h(px(300.))),
+                    )
+                    .child(
+                        div()
+                            .sticky()
+                            .top_0()
+                            .h(px(20.))
+                            .debug_selector(|| "outer-header".into()),
+                    )
+                    .child(div().h(px(500.)))
+                    .into_any_element()
+            }
+        });
+
+        tops_at(cx, &outer, 30., []);
+        let selectors = ["inner-header", "outer-header"];
+        assert_eq!(tops_at(cx, &inner, 50., selectors), [-30., 70.]);
+        assert_eq!(tops_at(cx, &outer, 150., selectors), [-150., 0.]);
+    }
+
+    #[gpui::test]
+    fn stuck_header_covers_the_row_beneath(cx: &mut TestAppContext) {
+        let handle = ScrollHandle::new();
+        let clicks = Rc::new(RefCell::new(Vec::new()));
+        let cx = &mut open(cx, {
+            let (handle, clicks) = (handle.clone(), clicks.clone());
+            move || {
+                let item = |name: &'static str| {
+                    let clicks = clicks.clone();
+                    div()
+                        .id(name)
+                        .w(px(100.))
+                        .on_click(move |_, _, _| clicks.borrow_mut().push(name))
+                };
+                div()
+                    .id("scroller")
+                    .h(px(100.))
+                    .overflow_y_scroll()
+                    .track_scroll(&handle)
+                    .child(
+                        item("header")
+                            .sticky()
+                            .top_0()
+                            .h(px(20.))
+                            .bg(crate::red())
+                            .occlude(),
+                    )
+                    .child(item("row").h(px(300.)).bg(crate::blue()))
+                    .into_any_element()
+            }
+        });
+
+        tops_at(cx, &handle, 50., []);
+        cx.simulate_click(point(px(10.), px(10.)), Modifiers::default());
+        cx.simulate_click(point(px(10.), px(30.)), Modifiers::default());
+        assert_eq!(*clicks.borrow(), ["header", "row"]);
+
+        assert_eq!(top_quad(cx), crate::red().into());
+    }
+
+    #[gpui::test]
+    fn absolute_child_after_a_sticky_one_covers_it(cx: &mut TestAppContext) {
+        let clicks = Rc::new(RefCell::new(Vec::new()));
+        let cx = &mut open(cx, {
+            let clicks = clicks.clone();
+            move || {
+                let item = |name: &'static str| {
+                    let clicks = clicks.clone();
+                    div()
+                        .id(name)
+                        .size(px(20.))
+                        .occlude()
+                        .on_click(move |_, _, _| clicks.borrow_mut().push(name))
+                };
+                div()
+                    .size(px(100.))
+                    .overflow_hidden()
+                    .child(item("header").sticky().top_0().bg(crate::red()))
+                    .child(item("overlay").absolute().top_0().bg(crate::blue()))
+                    .into_any_element()
+            }
+        });
+
+        cx.simulate_click(point(px(10.), px(10.)), Modifiers::default());
+        assert_eq!(*clicks.borrow(), ["overlay"]);
+        assert_eq!(top_quad(cx), crate::blue().into());
+    }
+
+    #[gpui::test]
+    fn sticky_children_keep_their_written_place_for_tab_and_screen_readers(
+        cx: &mut TestAppContext,
+    ) {
+        let handle = ScrollHandle::new();
+        let items = ["a", "b", "c", "d", "e", "f"];
+        let focus_handles: Vec<FocusHandle> =
+            cx.update(|cx| items.map(|_| cx.focus_handle().tab_stop(true)).into());
+        let cx = &mut open(cx, {
+            let (handle, focus_handles) = (handle.clone(), focus_handles.clone());
+            move || {
+                let item = |ix: usize| {
+                    div()
+                        .id(items[ix])
+                        .role(Role::Button)
+                        .aria_label(items[ix])
+                        .track_focus(&focus_handles[ix])
+                        .h(px(20.))
+                };
+                div()
+                    .id("scroller")
+                    .role(Role::List)
+                    .h(px(50.))
+                    .overflow_y_scroll()
+                    .track_scroll(&handle)
+                    .child(item(0))
+                    .child(
+                        div()
+                            .child(item(1).sticky().top_0())
+                            .child(item(2))
+                            .child(item(3).sticky().top_0()),
+                    )
+                    .child(item(4))
+                    .child(item(5).sticky().top_0())
+                    .into_any_element()
+            }
+        });
+        cx.simulate_accessibility_activation();
+        tops_at(cx, &handle, 30., []);
+
+        cx.update(|window, cx| {
+            let tab_order = items.map(|_| {
+                window.focus_next(cx);
+                let focused = window.focused(cx);
+                focus_handles
+                    .iter()
+                    .position(|it| Some(it) == focused.as_ref())
+            });
+            assert_eq!(tab_order, [0, 1, 2, 3, 4, 5].map(Some));
+
+            let update = window.last_a11y_tree_update().unwrap();
+            let node = |id| {
+                &update
+                    .nodes
+                    .iter()
+                    .find(|(node_id, _)| *node_id == id)
+                    .unwrap()
+                    .1
+            };
+            let (_, list) = update
+                .nodes
+                .iter()
+                .find(|(_, node)| node.role() == Role::List)
+                .unwrap();
+            let labels: Vec<_> = list
+                .children()
+                .iter()
+                .map(|id| node(*id).label().unwrap())
+                .collect();
+            assert_eq!(labels, items);
+        });
+    }
+
+    #[gpui::test]
+    fn cached_view_follows_a_scrollport_resized_outside_the_window(cx: &mut TestAppContext) {
+        let height = Rc::new(Cell::new(2000.));
+        let cx = &mut open(cx, {
+            let height = height.clone();
+            let view = cx.update(|cx| {
+                cx.new(|_| {
+                    TestView(Box::new(|| {
+                        div()
+                            .size_full()
+                            .child(
+                                div()
+                                    .sticky()
+                                    .top(relative(0.1))
+                                    .h(px(20.))
+                                    .debug_selector(|| "header".into()),
+                            )
+                            .into_any_element()
+                    }))
+                })
+            });
+            move || {
+                div()
+                    .h(px(height.get()))
+                    .overflow_hidden()
+                    .child(
+                        view.clone()
+                            .cached(StyleRefinement::default().w_full().h(px(1000.))),
+                    )
+                    .into_any_element()
+            }
+        });
+
+        assert_eq!(cx.debug_bounds("header").unwrap().top(), px(200.));
+        height.set(3000.);
+        cx.update(|window, cx| {
+            let root = window.root::<TestView>().unwrap().unwrap();
+            root.update(cx, |_, cx| cx.notify());
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        assert_eq!(cx.debug_bounds("header").unwrap().top(), px(300.));
     }
 }

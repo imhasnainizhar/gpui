@@ -487,7 +487,9 @@ impl Element for UniformList {
                                 AvailableSpace::Definite(longest_item_size.height),
                             );
                             item.layout_as_root(available_space, window, cx);
-                            item.prepaint_at(item_origin, window, cx);
+                            window.with_scrollport(Some(padded_bounds), |window| {
+                                item.prepaint_at(item_origin, window, cx);
+                            });
                             frame_state.items.push(item);
                         }
 

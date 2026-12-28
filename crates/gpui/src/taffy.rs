@@ -1,6 +1,6 @@
 use crate::{
-    AbsoluteLength, App, Bounds, DefiniteLength, Edges, GridTemplate, Length, Pixels, Point, Size,
-    Style, Window,
+    AbsoluteLength, App, Bounds, DefiniteLength, Edges, GridTemplate, Length, Pixels, Point,
+    Position, Size, Style, Window,
     element::PathHash,
     size,
     util::{round_half_toward_zero, round_stroke_to_device_pixel, round_to_device_pixel},
@@ -193,6 +193,8 @@ struct LayoutCache {
     /// frame are removed.
     free_nodes: Vec<NodeId>,
     frame: u64,
+    /// Whether a sticky element requested its layout during the current frame.
+    has_sticky: bool,
     /// Scale factor Taffy's cached device-pixel styles and measurements were computed at.
     scale_factor: Option<f32>,
 }
@@ -205,6 +207,7 @@ impl Default for LayoutCache {
             nodes: SecondaryMap::new(),
             free_nodes: Vec::new(),
             frame: 1,
+            has_sticky: false,
             scale_factor: None,
         }
     }
@@ -354,6 +357,7 @@ impl TaffyLayoutEngine {
         let taffy = &mut self.taffy;
         let cache = &mut self.cache;
 
+        cache.has_sticky |= style.position == Position::Sticky;
         let frame = cache.frame;
         let scope_hash = scope;
         let scope = cache.scopes.entry(scope_hash).or_default();
@@ -711,6 +715,44 @@ impl TaffyLayoutEngine {
         }
     }
 
+    /// The indices of the children that are drawn above their siblings, if any are sticky:
+    /// those, and like in browsers the absolute ones written after the first of them.
+    pub(crate) fn raised_children(&self, children: &[LayoutId]) -> Vec<usize> {
+        let mut raised = Vec::new();
+        if !self.cache.has_sticky {
+            return raised;
+        }
+        for (ix, child) in children.iter().enumerate() {
+            match self.cache.nodes[node_key((*child).into())].style.position {
+                Position::Relative => {}
+                Position::Absolute if raised.is_empty() => {}
+                Position::Absolute | Position::Sticky => raised.push(ix),
+            }
+        }
+        raised
+    }
+
+    /// The `top` inset of a sticky node, and its bottom margin. `None` if it can't stick.
+    /// A percentage inset is relative to the height of the scrollport.
+    pub(crate) fn sticky_top_and_bottom_margin(
+        &self,
+        id: LayoutId,
+        scrollport_height: Pixels,
+        scale_factor: f32,
+    ) -> Option<(Pixels, Pixels)> {
+        let style = self.taffy.style(id.into()).expect(EXPECT_MESSAGE);
+        let top = style.inset.top;
+        if style.position != taffy::style::Position::Sticky || top.is_auto() {
+            return None;
+        }
+        let top = top.resolve_or_zero(Some(scrollport_height.0 * scale_factor), |_, _| 0.0);
+        let layout = self.taffy.layout(id.into()).expect(EXPECT_MESSAGE);
+        Some((
+            Pixels(top / scale_factor),
+            Pixels(layout.margin.bottom / scale_factor),
+        ))
+    }
+
     fn absolute_layout(&mut self, id: LayoutId, scale_factor: f32) -> AbsoluteLayout {
         if let Some(layout) = self.absolute_layouts.get(&id) {
             return *layout;
@@ -754,6 +796,7 @@ impl LayoutCache {
             taffy.remove(id).expect(EXPECT_MESSAGE);
         }
 
+        self.has_sticky = false;
         let frame = self.frame;
         let free_nodes = &mut self.free_nodes;
         match dropped {

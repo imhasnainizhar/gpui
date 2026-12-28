@@ -1138,6 +1138,21 @@ pub enum Position {
     ///
     /// WARNING: to opt-out of layouting entirely, you must use [`Display::None`] instead on your [`Style`] object.
     Absolute,
+    /// The item is laid out in normal flow, then moved down as needed to stay at least `top` below the top
+    /// of the nearest scroll container, without leaving its parent. The distance is measured from inside
+    /// the border and padding of that container: a `div` whose vertical overflow is hidden or scrolls,
+    /// a `list` or a `uniform_list`.
+    ///
+    /// Only direct children of a `div` stick, so an item of a list can't be sticky, but a child of the item can.
+    /// Without a `top` inset the item never sticks, and the `left`, `right` and `bottom` insets have no effect.
+    ///
+    /// The item draws over its siblings, except [`Position::Absolute`] ones written after it, which draw over
+    /// the siblings in normal flow too. It lets the mouse through to what it covers unless it uses
+    /// [`block_mouse_except_scroll`](crate::InteractiveElement::block_mouse_except_scroll).
+    ///
+    /// It is prepainted last, even with [`with_dynamic_prepaint_order`](crate::Div::with_dynamic_prepaint_order).
+    /// [`on_children_prepainted`](crate::Div::on_children_prepainted) gets its bounds from before the move.
+    Sticky,
 }
 
 impl From<AlignItems> for taffy::style::AlignItems {
@@ -1218,6 +1233,7 @@ impl From<Position> for taffy::style::Position {
         match value {
             Position::Relative => Self::Relative,
             Position::Absolute => Self::Absolute,
+            Position::Sticky => Self::Sticky,
         }
     }
 }

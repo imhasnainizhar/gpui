@@ -120,6 +120,14 @@ pub(crate) fn position_style_methods(input: TokenStream) -> TokenStream {
             self
         }
 
+        /// Sets the position of the element to `sticky`. Use it with a `top` inset, such as
+        /// `.sticky().top_0()`: other insets have no effect. See `Position::Sticky` for its limits.
+        /// [Docs](https://tailwindcss.com/docs/position)
+        #visibility fn sticky(mut self) -> Self {
+            self.style().position = Some(::gpui::Position::Sticky);
+            self
+        }
+
         #(#methods)*
     };
 
