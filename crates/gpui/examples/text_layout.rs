@@ -51,6 +51,27 @@ impl Render for HelloWorld {
             )
             .child(
                 div()
+                    .letter_spacing(px(4.))
+                    .text_decoration_1()
+                    .child("Text left (letter_spacing 4px)"),
+            )
+            .child(
+                div()
+                    .text_right()
+                    .letter_spacing(px(-1.))
+                    .child("Text right (letter_spacing -1px)"),
+            )
+            .child(
+                div()
+                    .w(px(240.))
+                    .border_1()
+                    .border_color(gpui::blue())
+                    .letter_spacing(px(4.))
+                    .text_ellipsis()
+                    .child("Truncated text (letter_spacing 4px)"),
+            )
+            .child(
+                div()
                     .flex()
                     .gap_2()
                     .justify_between()

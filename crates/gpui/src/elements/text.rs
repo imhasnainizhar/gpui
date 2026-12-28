@@ -1424,6 +1424,21 @@ mod tests {
     };
 
     #[crate::test]
+    fn children_inherit_letter_spacing(cx: &mut crate::TestAppContext) {
+        let mut window = cx.add_empty_window();
+        let width = |window: &mut crate::VisualTestContext, spacing| {
+            let text = StyledText::new("AB");
+            let layout = text.layout().clone();
+            window.draw(point(px(0.), px(0.)), size(px(160.), px(100.)), |_, _| {
+                div().letter_spacing(spacing).child(div().child(text))
+            });
+            layout.line_layouts()[0].width()
+        };
+        let unspaced = width(&mut window, px(0.));
+        assert_eq!(width(&mut window, px(3.)), unspaced + px(6.));
+    }
+
+    #[crate::test]
     fn text_layout_hit_tests_aligned_text(cx: &mut crate::TestAppContext) {
         let mut window = cx.add_empty_window();
         let origin = point(px(13.), px(23.));

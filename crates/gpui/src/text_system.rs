@@ -1,6 +1,7 @@
 mod font_face_info;
 mod font_fallbacks;
 mod font_features;
+mod letter_spacing;
 mod line;
 mod line_layout;
 mod line_wrapper;
@@ -29,6 +30,7 @@ use gpui_util::{
 };
 use hashlink::LruCache;
 use itertools::Itertools;
+use letter_spacing::LetterSpacing;
 use parking_lot::{Mutex, RwLock, RwLockUpgradableReadGuard};
 use smallvec::{SmallVec, smallvec};
 use std::{
@@ -953,12 +955,14 @@ impl WindowTextSystem {
         }
         let mut runs = runs.iter().filter(|run| run.len > 0).cloned().peekable();
         let mut font_runs = self.font_runs_buffer.take();
+        let mut letter_spacing = LetterSpacing::default();
 
         let mut lines = SmallVec::new();
         let mut remaining = line_clamp;
 
         let mut process_line = |line_text: SharedString, line_start, line_end| {
             font_runs.clear();
+            letter_spacing.clear();
 
             let mut decoration_runs = <Vec<DecorationRun>>::new();
             let mut run_start = line_start;
@@ -989,7 +993,9 @@ impl WindowTextSystem {
                     true
                 };
 
-                let font_id = self.resolve_font(&run.font);
+                letter_spacing.push(run_start - line_start, run.letter_spacing);
+
+                let font_id = self.resolve_run_font(run);
                 if let Some(font_run) = font_runs.last_mut()
                     && font_id == font_run.font_id
                     && !decoration_changed
@@ -1010,9 +1016,14 @@ impl WindowTextSystem {
                 run_start += run_len_within_line;
             }
 
-            let layout = self
-                .line_layout_cache
-                .layout_wrapped_line(&line_text, font_size, &font_runs, wrap_width, remaining);
+            let layout = self.line_layout_cache.layout_wrapped_line(
+                &line_text,
+                font_size,
+                &font_runs,
+                &letter_spacing,
+                wrap_width,
+                remaining,
+            );
             remaining = remaining.map(|rows| rows - layout.row_count());
 
             lines.push(WrappedLine {
@@ -1069,15 +1080,23 @@ impl WindowTextSystem {
         Text: AsRef<str>,
         SharedString: From<Text>,
     {
-        let font_runs = self.font_runs(runs);
-        let layout = self
-            .line_layout_cache
-            .layout_line(text, font_size, &font_runs, force_width);
+        let font_runs = self.font_runs(runs, force_width);
+        let letter_spacing = match force_width {
+            Some(_) => LetterSpacing::default(),
+            None => LetterSpacing::from_runs(runs),
+        };
+        let layout = self.line_layout_cache.layout_line(
+            text,
+            font_size,
+            &font_runs,
+            &letter_spacing,
+            force_width,
+        );
         self.font_runs_buffer.set(font_runs);
         layout
     }
 
-    fn font_runs(&self, runs: &[TextRun]) -> Vec<FontRun> {
+    fn font_runs(&self, runs: &[TextRun], force_width: Option<Pixels>) -> Vec<FontRun> {
         let mut last_run = None::<&TextRun>;
         let mut font_runs = self.font_runs_buffer.take();
         font_runs.clear();
@@ -1096,7 +1115,10 @@ impl WindowTextSystem {
                 true
             };
 
-            let font_id = self.resolve_font(&run.font);
+            let font_id = match force_width {
+                Some(_) => self.resolve_font(&run.font),
+                None => self.resolve_run_font(run),
+            };
             if let Some(font_run) = font_runs.last_mut()
                 && font_id == font_run.font_id
                 && !decoration_changed
@@ -1113,9 +1135,21 @@ impl WindowTextSystem {
         font_runs
     }
 
+    /// Resolves the font to shape `run` with. As in CSS, spaced text doesn't form ligatures
+    /// unless the run's font features ask for them.
+    fn resolve_run_font(&self, run: &TextRun) -> FontId {
+        if run.letter_spacing == Pixels::ZERO {
+            return self.resolve_font(&run.font);
+        }
+        self.resolve_font(&Font {
+            features: run.font.features.without_default_ligatures(),
+            ..run.font.clone()
+        })
+    }
+
     fn single_char_width(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> Pixels {
         self.line_layout_cache
-            .layout_line(text, font_size, runs, None)
+            .layout_line(text, font_size, runs, &LetterSpacing::default(), None)
             .width
     }
 
@@ -1344,6 +1378,9 @@ pub struct TextRun {
     pub underline: Option<UnderlineStyle>,
     /// The strikethrough style (if any)
     pub strikethrough: Option<StrikethroughStyle>,
+    /// The space added after each grapheme cluster, which can be negative.
+    /// Layouts with a forced width ignore it.
+    pub letter_spacing: Pixels,
 }
 
 #[cfg(all(target_os = "macos", test))]

@@ -17,7 +17,7 @@ use std::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
-use super::LineWrapper;
+use super::{LineWrapper, letter_spacing::LetterSpacing};
 
 /// A laid out and styled line of text
 #[derive(Default, Debug)]
@@ -1216,6 +1216,7 @@ impl LineLayoutCache {
         text: Text,
         font_size: Pixels,
         runs: &[FontRun],
+        letter_spacing: &LetterSpacing,
         wrap_width: Option<Pixels>,
         max_lines: Option<usize>,
     ) -> Arc<WrappedLineLayout>
@@ -1228,6 +1229,7 @@ impl LineLayoutCache {
             text: text.as_ref(),
             font_size,
             runs,
+            letter_spacing,
             wrap_width,
             max_lines,
             force_width: None,
@@ -1255,6 +1257,7 @@ impl LineLayoutCache {
                 &text,
                 font_size,
                 runs,
+                letter_spacing,
                 None,
                 |line| {
                     let wrap_boundaries = wrap_width.map_or_else(SmallVec::new, |width| {
@@ -1271,6 +1274,7 @@ impl LineLayoutCache {
                 text,
                 font_size,
                 runs: SmallVec::from(runs),
+                letter_spacing: letter_spacing.clone(),
                 wrap_width,
                 max_lines,
                 force_width: None,
@@ -1291,6 +1295,7 @@ impl LineLayoutCache {
         text: Text,
         font_size: Pixels,
         runs: &[FontRun],
+        letter_spacing: &LetterSpacing,
         force_width: Option<Pixels>,
     ) -> Arc<LineLayout>
     where
@@ -1303,6 +1308,7 @@ impl LineLayoutCache {
             text,
             font_size,
             runs,
+            letter_spacing,
             force_width,
             |line| line.layout.clone(),
         )
@@ -1314,6 +1320,7 @@ impl LineLayoutCache {
         text: Text,
         font_size: Pixels,
         runs: &[FontRun],
+        letter_spacing: &LetterSpacing,
         force_width: Option<Pixels>,
         f: impl FnOnce(&CachedLine) -> R,
     ) -> R
@@ -1325,6 +1332,7 @@ impl LineLayoutCache {
             text: text.as_ref(),
             font_size,
             runs,
+            letter_spacing,
             wrap_width: None,
             max_lines: None,
             force_width,
@@ -1346,12 +1354,20 @@ impl LineLayoutCache {
 
             if let Some(force_width) = force_width {
                 apply_force_width_to_layout(&mut layout, force_width);
+            } else {
+                apply_letter_spacing_to_layout(
+                    &mut layout,
+                    self.platform_text_system.as_ref(),
+                    &text,
+                    letter_spacing,
+                );
             }
 
             let key = Arc::new(CacheKey {
                 text,
                 font_size,
                 runs: SmallVec::from(runs),
+                letter_spacing: letter_spacing.clone(),
                 wrap_width: None,
                 max_lines: None,
                 force_width,
@@ -1418,6 +1434,77 @@ fn apply_force_width_to_layout(layout: &mut LineLayout, force_width: Pixels) {
     }
 }
 
+/// Adds the spacing to the right of each grapheme cluster in paint order. The glyphs of a
+/// cluster stay together, and a glyph that covers several clusters is spaced once.
+fn apply_letter_spacing_to_layout(
+    layout: &mut LineLayout,
+    platform_text_system: &dyn PlatformTextSystem,
+    text: &str,
+    letter_spacing: &LetterSpacing,
+) {
+    if letter_spacing.is_empty() {
+        return;
+    }
+    let grapheme_starts: Vec<usize> = if text.is_ascii() {
+        Vec::new()
+    } else {
+        text.grapheme_indices(true).map(|(ix, _)| ix).collect()
+    };
+    let grapheme_start = |index| {
+        let next = grapheme_starts.partition_point(|&start| start <= index);
+        next.checked_sub(1).map_or(index, |ix| grapheme_starts[ix])
+    };
+
+    let advances = |font_id, glyph: &ShapedGlyph| {
+        text.is_ascii()
+            || platform_text_system
+                .advance(font_id, glyph.id)
+                .is_ok_and(|advance| advance.width > 0.)
+    };
+
+    // A cluster starts at its leftmost glyph that advances. Marks usually don't, but some fonts
+    // give them a width. In right-to-left text they can come before their base.
+    struct Cluster {
+        index: usize,
+        glyph_count: usize,
+        x: Pixels,
+        advances: bool,
+    }
+    let mut clusters: Vec<Cluster> = Vec::new();
+    for run in &layout.runs {
+        for glyph in &run.glyphs {
+            let index = grapheme_start(glyph.index);
+            let advances = advances(run.font_id, glyph);
+            if let Some(cluster) = clusters.last_mut().filter(|cluster| cluster.index == index) {
+                cluster.glyph_count += 1;
+                if advances && (!cluster.advances || glyph.position.x < cluster.x) {
+                    cluster.x = glyph.position.x;
+                    cluster.advances = true;
+                }
+            } else {
+                clusters.push(Cluster {
+                    index,
+                    glyph_count: 1,
+                    x: glyph.position.x,
+                    advances,
+                });
+            }
+        }
+    }
+
+    let runs = layout.runs.iter_mut();
+    let mut glyphs = runs.flat_map(|run| &mut run.glyphs.glyphs);
+    let ends = clusters.iter().skip(1).map(|cluster| cluster.x);
+    let mut added = Pixels::ZERO;
+    for (cluster, end) in clusters.iter().zip(ends.chain([layout.width])) {
+        for glyph in glyphs.by_ref().take(cluster.glyph_count) {
+            glyph.position.x += added;
+        }
+        added += letter_spacing.after_cluster(cluster.index, end - cluster.x);
+    }
+    layout.width += added;
+}
+
 /// A run of text with a single font.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 #[expect(missing_docs)]
@@ -1435,6 +1522,7 @@ struct CacheKey {
     text: SharedString,
     font_size: Pixels,
     runs: SmallVec<[FontRun; 1]>,
+    letter_spacing: LetterSpacing,
     wrap_width: Option<Pixels>,
     max_lines: Option<usize>,
     force_width: Option<Pixels>,
@@ -1445,6 +1533,7 @@ struct CacheKeyRef<'a> {
     text: &'a str,
     font_size: Pixels,
     runs: &'a [FontRun],
+    letter_spacing: &'a LetterSpacing,
     wrap_width: Option<Pixels>,
     max_lines: Option<usize>,
     force_width: Option<Pixels>,
@@ -1470,6 +1559,7 @@ impl AsCacheKeyRef for CacheKey {
             text,
             font_size,
             runs,
+            letter_spacing,
             wrap_width,
             max_lines,
             force_width,
@@ -1478,6 +1568,7 @@ impl AsCacheKeyRef for CacheKey {
             text,
             font_size: *font_size,
             runs: runs.as_slice(),
+            letter_spacing,
             wrap_width: *wrap_width,
             max_lines: *max_lines,
             force_width: *force_width,
@@ -1547,6 +1638,70 @@ mod tests {
                     .all(|capacity| (128..=1024).contains(capacity)),
                 "{capacities:?}"
             );
+        }
+    }
+
+    /// A run whose text advances by 6 pixels per character at a font size of 10 pixels.
+    fn spaced_run(len: usize, letter_spacing: Pixels) -> TextRun {
+        TextRun {
+            len,
+            letter_spacing,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn letter_spacing_follows_each_grapheme_cluster() {
+        let system =
+            WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new()))));
+        let text = "ae\u{301}bc";
+        let runs = [spaced_run(4, px(2.)), spaced_run(2, px(-1.))];
+        let line = system.layout_line(text, px(10.), &runs, None);
+
+        let glyphs = line.runs.iter().flat_map(|run| &run.glyphs);
+        let positions: Vec<_> = glyphs
+            .map(|glyph| (glyph.index, glyph.position.x))
+            .collect();
+        assert_eq!(
+            positions,
+            [
+                (0, px(0.)),
+                (1, px(8.)),
+                (2, px(14.)),
+                (4, px(22.)),
+                (5, px(27.))
+            ]
+        );
+        assert_eq!(line.width, px(32.));
+        for (index, x) in [(0, px(0.)), (1, px(8.)), (4, px(22.)), (5, px(27.))] {
+            assert_eq!(line.x_for_index(index), x, "{index}");
+            assert_eq!(line.index_for_x(x + px(0.5)), Some(index), "{index}");
+        }
+        assert_eq!(line.index_for_x(px(7.5)), Some(0), "in the added space");
+
+        let collapsed = system.layout_line("abc", px(10.), &[spaced_run(3, px(-20.))], None);
+        assert_eq!(collapsed.width, px(0.));
+    }
+
+    #[test]
+    fn letter_spacing_is_part_of_the_layout_cache_keys() {
+        let system =
+            WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new()))));
+        let wrapped_rows = |spacing| {
+            let runs = [spaced_run(9, spacing)];
+            let lines = system
+                .shape_text("aaaa bbbb".into(), px(10.), &runs, Some(px(60.)), None)
+                .unwrap();
+            lines[0].row_count()
+        };
+        let width = |runs: &[TextRun]| system.layout_line("abcd", px(10.), runs, None).width;
+        for _ in 0..2 {
+            assert_eq!(wrapped_rows(px(0.)), 1);
+            assert_eq!(wrapped_rows(px(2.)), 2);
+            assert_eq!(width(&[spaced_run(4, px(0.))]), px(24.));
+            assert_eq!(width(&[spaced_run(4, px(2.))]), px(32.));
+            let first_letter = [spaced_run(1, px(2.)), spaced_run(3, px(0.))];
+            assert_eq!(width(&first_letter), px(26.));
         }
     }
 
@@ -2456,11 +2611,32 @@ mod tests {
         }];
 
         let cold_cache = LineLayoutCache::new(Arc::new(NoopTextSystem::new()), Arc::default());
-        let cold = cold_cache.layout_wrapped_line("ab", px(0.), &runs, Some(px(0.)), None);
+        let cold = cold_cache.layout_wrapped_line(
+            "ab",
+            px(0.),
+            &runs,
+            &LetterSpacing::default(),
+            Some(px(0.)),
+            None,
+        );
 
         let warm_cache = LineLayoutCache::new(Arc::new(NoopTextSystem::new()), Arc::default());
-        warm_cache.layout_wrapped_line("ab", px(0.), &runs, Some(-px(0.)), None);
-        let warm = warm_cache.layout_wrapped_line("ab", px(0.), &runs, Some(px(0.)), None);
+        warm_cache.layout_wrapped_line(
+            "ab",
+            px(0.),
+            &runs,
+            &LetterSpacing::default(),
+            Some(-px(0.)),
+            None,
+        );
+        let warm = warm_cache.layout_wrapped_line(
+            "ab",
+            px(0.),
+            &runs,
+            &LetterSpacing::default(),
+            Some(px(0.)),
+            None,
+        );
 
         assert_eq!(warm.wrap_boundaries, cold.wrap_boundaries);
     }
@@ -2473,7 +2649,16 @@ mod tests {
             font_id: FontId(1),
         }];
         let cache = LineLayoutCache::new(Arc::new(NoopTextSystem::new()), Arc::default());
-        let shape = |width, clamp| cache.layout_wrapped_line(text, px(14.), &runs, width, clamp);
+        let shape = |width, clamp| {
+            cache.layout_wrapped_line(
+                text,
+                px(14.),
+                &runs,
+                &LetterSpacing::default(),
+                width,
+                clamp,
+            )
+        };
         let plan = || {
             let state = cache.state.borrow();
             let line = state.current_frame.lines.values().next().unwrap();
@@ -2506,10 +2691,24 @@ mod tests {
         }];
         let cache = LineLayoutCache::new(Arc::new(NoopTextSystem::new()), Arc::default());
 
-        let unclamped = cache.layout_wrapped_line(text, px(14.), &runs, Some(px(50.)), None);
+        let unclamped = cache.layout_wrapped_line(
+            text,
+            px(14.),
+            &runs,
+            &LetterSpacing::default(),
+            Some(px(50.)),
+            None,
+        );
         assert!(unclamped.wrap_boundaries.len() > 1);
 
-        let clamped = cache.layout_wrapped_line(text, px(14.), &runs, Some(px(50.)), Some(1));
+        let clamped = cache.layout_wrapped_line(
+            text,
+            px(14.),
+            &runs,
+            &LetterSpacing::default(),
+            Some(px(50.)),
+            Some(1),
+        );
         assert!(clamped.wrap_boundaries.is_empty());
     }
 }

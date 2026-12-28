@@ -112,6 +112,18 @@ impl FontFeatures {
         Self::new([(FontFeatureTag::CALT, 0)])
     }
 
+    /// Disables the ligature features that fonts apply by default, except those set here.
+    pub(crate) fn without_default_ligatures(&self) -> Self {
+        const LIGATURES: [FontFeatureTag; 3] = [
+            FontFeatureTag::expect_valid(*b"liga"),
+            FontFeatureTag::expect_valid(*b"clig"),
+            FontFeatureTag::CALT,
+        ];
+        let is_set = |tag| self.0.iter().any(|(set, _)| *set == tag);
+        let disabled = LIGATURES.into_iter().filter(|&tag| !is_set(tag));
+        Self::new(self.0.iter().copied().chain(disabled.map(|tag| (tag, 0))))
+    }
+
     /// Get the tag name list of the font OpenType features
     /// only enabled or disabled features are returned
     pub fn tag_value_list(&self) -> &[(FontFeatureTag, u32)] {

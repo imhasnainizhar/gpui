@@ -304,7 +304,7 @@ impl TextInput {
             color,
             background_color: None,
             underline: None,
-            strikethrough: None,
+            ..Default::default()
         };
         let Some(marked_range) = &self.marked_range else {
             return vec![run];

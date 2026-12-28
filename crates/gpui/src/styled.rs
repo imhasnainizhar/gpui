@@ -1,9 +1,9 @@
 use crate::{
     AbsoluteLength, AlignContent, AlignItems, AlignSelf, BorderStyle, CursorStyle, DefiniteLength,
     Display, Fill, FlexDirection, FlexWrap, Font, FontFeatures, FontStyle, FontWeight,
-    GridPlacement, GridTemplate, GridTemplateMinSize, Hsla, JustifyContent, Length, SharedString,
-    StrikethroughStyle, StyleRefinement, TextAlign, TextOverflow, TextStyleRefinement,
-    UnderlineStyle, WhiteSpace, px, relative, rems,
+    GridPlacement, GridTemplate, GridTemplateMinSize, Hsla, JustifyContent, Length, Pixels,
+    SharedString, StrikethroughStyle, StyleRefinement, TextAlign, TextOverflow,
+    TextStyleRefinement, UnderlineStyle, WhiteSpace, px, relative, rems,
 };
 
 const ELLIPSIS: SharedString = SharedString::new_static("…");
@@ -762,6 +762,17 @@ pub trait Styled: Sized {
     /// unitless `line-height: 1.5` in CSS. Each child applies it to its own font size.
     fn line_height(mut self, line_height: impl Into<DefiniteLength>) -> Self {
         self.text_style().line_height = Some(line_height.into());
+        self
+    }
+
+    /// Sets the space added after each grapheme cluster in this element and its children.
+    ///
+    /// Negative spacing tightens the text. Like `letter-spacing` in CSS, spaced text doesn't
+    /// form ligatures unless [`Self::font_features`] enables them. A fallback font used because
+    /// the font family is missing may still form ligatures. Spacing also separates the letters
+    /// of joined scripts such as Arabic.
+    fn letter_spacing(mut self, letter_spacing: impl Into<Pixels>) -> Self {
+        self.text_style().letter_spacing = Some(letter_spacing.into());
         self
     }
 

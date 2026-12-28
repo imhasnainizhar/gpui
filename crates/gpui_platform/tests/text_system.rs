@@ -509,6 +509,66 @@ fn proportional_wrapping_and_end_truncation_agree() -> Result<()> {
 }
 
 #[test]
+fn letter_spacing_separates_ligatures_and_bidirectional_text() -> Result<()> {
+    let platform_text_system = text_system_with_ibm_plex()?;
+    platform_text_system.add_fonts(vec![Cow::Borrowed(LILEX), Cow::Borrowed(NOTO_HEBREW)])?;
+    let text_system =
+        WindowTextSystem::new(Arc::new(TextSystem::new(platform_text_system.clone())));
+    let forced_layout = |text: &str, font: Font, letter_spacing, force_width| {
+        let run = TextRun {
+            len: text.len(),
+            font,
+            letter_spacing,
+            ..Default::default()
+        };
+        text_system.layout_line(text, px(16.), &[run], force_width)
+    };
+    let layout =
+        |text: &str, font: Font, letter_spacing| forced_layout(text, font, letter_spacing, None);
+
+    let glyphs = |text: &str, font: Font, letter_spacing| -> Vec<GlyphId> {
+        let layout = layout(text, font, letter_spacing);
+        let glyphs = layout.runs.iter().flat_map(|run| &run.glyphs);
+        glyphs.map(|glyph| glyph.id).collect()
+    };
+    let greater_than = glyphs(">", font("Lilex"), px(0.));
+    let pair = greater_than.repeat(2);
+    assert_ne!(glyphs(">>", font("Lilex"), px(0.)), pair);
+    assert_eq!(glyphs(">>", font("Lilex"), px(2.)), pair);
+    let with_ligatures = Font {
+        features: FontFeatures::new([(gpui::FontFeatureTag::CALT, 1)]),
+        ..font("Lilex")
+    };
+    assert_ne!(glyphs(">>", with_ligatures, px(2.)), pair);
+
+    let forced = |spacing| {
+        let layout = forced_layout(">>", font("Lilex"), spacing, Some(px(10.)));
+        let glyphs = layout.runs.iter().flat_map(|run| &run.glyphs);
+        let glyphs: Vec<_> = glyphs.map(|glyph| (glyph.id, glyph.position)).collect();
+        (glyphs, layout.width)
+    };
+    assert_eq!(forced(px(2.)), forced(px(0.)), "a forced width ignores it");
+
+    let text = "ab \u{05d0}\u{05d1}\u{05d2} cd";
+    let unspaced = layout(text, font("IBM Plex Sans"), px(0.));
+    let spaced = layout(text, font("IBM Plex Sans"), px(2.));
+    let added = px(2.) * text.chars().count();
+    assert!((spaced.width - unspaced.width - added).abs() < px(0.01));
+    for (index, _) in text.char_indices() {
+        let x = spaced.x_for_index(index);
+        assert_eq!(spaced.index_for_x(x + px(0.5)), Some(index), "{index}");
+    }
+
+    // The points of these letters are offset from them and can come first in paint order.
+    let pointed = "ab \u{05e9}\u{05c1}\u{05b8}\u{05dc}\u{05d5}\u{05b9}\u{05dd} cd";
+    let collapsed = layout(pointed, font("IBM Plex Sans"), px(-100.));
+    for glyph in collapsed.runs.iter().flat_map(|run| &run.glyphs) {
+        assert!(glyph.position.x > px(-0.01), "{glyph:?} moved backwards");
+    }
+    Ok(())
+}
+
+#[test]
 fn layout_line_with_mixed_direction_paragraphs() -> Result<()> {
     let text_system = text_system_with_ibm_plex()?;
 
